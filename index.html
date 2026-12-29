@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Tu próxima canción</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#121212;color:#fff;margin:0;
+       display:flex;justify-content:center;padding:40px 16px;text-align:center}
+  main{max-width:420px;width:100%}
+  button{background:#1db954;color:#000;border:0;border-radius:30px;padding:14px 28px;
+         font-size:16px;font-weight:700;cursor:pointer;margin:8px}
+  button:disabled{opacity:.5;cursor:wait}
+  input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:0;font-size:15px}
+  img{width:100%;border-radius:12px;margin:20px 0 8px}
+  a{color:#1db954} p{color:#b3b3b3;line-height:1.5} h2{margin:8px 0}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>Tu próxima canción</h1>
+  <p id="estado"></p>
+
+  <section id="entrada" hidden>
+    <input id="clientId" placeholder="Pega aquí tu Client ID" autocomplete="off">
+    <button id="conectar">Conectar con Spotify</button>
+  </section>
+
+  <section id="app" hidden>
+    <button id="recomendar">Recomiéndame una</button>
+    <div id="resultado" hidden>
+      <img id="portada" alt="Portada del álbum">
+      <h2 id="titulo"></h2>
+      <p id="artista"></p>
+      <p id="motivo"></p>
+      <a id="enlace" target="_blank" rel="noopener">Escuchar en Spotify</a>
+      <p><button id="conocida">Ya la conocía, dame otra</button></p>
+    </div>
+  </section>
+</main>
+
+<script>
+const REDIRECT = location.origin + location.pathname;
+const $ = id => document.getElementById(id);
+const estado = t => $("estado").textContent = t;
+const alAzar = a => a[Math.floor(Math.random() * a.length)];
+const clave = t => (t.name.split(" - ")[0] + "|" + t.artists[0].name).toLowerCase();
+
+let perfil = null;            // gustos ya leídos
+// Lo ya sugerido o marcado como conocido se recuerda en este celular
+const sugeridas = new Set(JSON.parse(localStorage.getItem("vistas") || "[]"));
+const recordar = k => { sugeridas.add(k); localStorage.setItem("vistas", JSON.stringify([...sugeridas])); };
+
+function b64url(bytes) {
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function conectar() {
+  const id = $("clientId").value.trim();
+  if (!id) return estado("Falta el Client ID.");
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(64)));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  localStorage.setItem("clientId", id);
+  localStorage.setItem("verifier", verifier);
+  localStorage.setItem("state", state);
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: id, response_type: "code", redirect_uri: REDIRECT, state,
+    scope: "user-top-read user-library-read user-read-recently-played",
+    code_challenge_method: "S256",
+    code_challenge: b64url(new Uint8Array(hash))
+  });
+}
+
+async function pedirToken(datos) {
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    body: new URLSearchParams({ client_id: localStorage.getItem("clientId"), ...datos })
+  });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error_description || "No se pudo iniciar sesión.");
+  localStorage.setItem("token", d.access_token);
+  if (d.refresh_token) localStorage.setItem("refresh", d.refresh_token);
+}
+
+const canjear = code => pedirToken({
+  grant_type: "authorization_code", code, redirect_uri: REDIRECT,
+  code_verifier: localStorage.getItem("verifier")
+});
+
+async function api(ruta, reintento) {
+  const r = await fetch("https://api.spotify.com/v1" + ruta, {
+    headers: { Authorization: "Bearer " + localStorage.getItem("token") }
+  });
+  if (r.status === 401) {
+    const refresh = localStorage.getItem("refresh");
+    if (!reintento && refresh) {
+      try {
+        await pedirToken({ grant_type: "refresh_token", refresh_token: refresh });
+        return api(ruta, true);
+      } catch (e) { localStorage.removeItem("refresh"); }
+    }
+    localStorage.removeItem("token");
+    mostrar();
+    throw new Error("La sesión venció. Vuelve a conectar.");
+  }
+  if (r.status === 403) throw new Error("Spotify negó el acceso. Revisa Premium y User Management.");
+  if (r.status === 429) throw new Error("Demasiadas peticiones. Espera un momento.");
+  if (!r.ok) throw new Error("Error de Spotify " + r.status);
+  return r.json();
+}
+
+async function leerGustos() {
+  estado("Leyendo tus canciones…");
+  const conocidas = new Set(), artistas = new Map(), colaboradores = new Map();
+  const anotar = t => { conocidas.add(t.id); conocidas.add(clave(t)); };
+
+  for (const rango of ["short_term", "medium_term", "long_term"]) {
+    const [canciones, tops] = await Promise.all([
+      api("/me/top/tracks?limit=50&time_range=" + rango),
+      api("/me/top/artists?limit=20&time_range=" + rango)
+    ]);
+    tops.items.forEach(a => artistas.set(a.id, a.name));
+    canciones.items.forEach(t => {
+      anotar(t);
+      t.artists.forEach(a => colaboradores.set(a.id, a.name));
+    });
+  }
+  // Hasta 2000 canciones guardadas, para no recomendarte una que ya tienes
+  for (let offset = 0; offset < 2000; offset += 50) {
+    const pagina = await api("/me/tracks?limit=50&offset=" + offset);
+    pagina.items.forEach(i => anotar(i.track));
+    if (!pagina.next) break;
+  }
+  const recientes = await api("/me/player/recently-played?limit=50");
+  recientes.items.forEach(i => anotar(i.track));
+  artistas.forEach((_, id) => colaboradores.delete(id));
+  return { conocidas, artistas: [...artistas], colaboradores: [...colaboradores] };
+}
+
+async function buscarNueva() {
+  for (let intento = 0; intento < 12; intento++) {
+    // Primero artistas que NO son tus habituales; tus favoritos solo como respaldo
+    const esColab = perfil.colaboradores.length > 0 &&
+                    (perfil.artistas.length === 0 || intento < 9);
+    const fuente = esColab ? perfil.colaboradores : perfil.artistas;
+    if (!fuente.length) break;
+    const [id, nombre] = alAzar(fuente);
+    const offset = intento < 6 ? alAzar([0, 10, 20]) : 0;
+    const d = await api("/search?" + new URLSearchParams({
+      q: 'artist:"' + nombre + '"', type: "track", limit: "10", offset
+    }));
+    const nuevas = d.tracks.items.filter(t =>
+      t.artists.some(a => a.id === id) &&
+      !perfil.conocidas.has(t.id) && !perfil.conocidas.has(clave(t)) &&
+      !sugeridas.has(clave(t)));
+    if (nuevas.length) {
+      return { cancion: alAzar(nuevas), motivo: esColab
+        ? nombre + " ha colaborado en canciones que escuchas."
+        : "Porque escuchas a " + nombre + "." };
+    }
+  }
+  throw new Error("No encontré nada nuevo. Intenta otra vez.");
+}
+
+let actual = null;
+
+async function recomendar() {
+  $("recomendar").disabled = true;
+  try {
+    perfil = perfil || await leerGustos();
+    if (!perfil.artistas.length && !perfil.colaboradores.length)
+      throw new Error("Tu cuenta aún no tiene suficiente historial.");
+    estado("Buscando…");
+    const { cancion, motivo } = await buscarNueva();
+    recordar(clave(cancion));
+    actual = cancion;
+    $("portada").src = cancion.album.images[0]?.url || "";
+    $("titulo").textContent = cancion.name;
+    $("artista").textContent = cancion.artists.map(a => a.name).join(", ");
+    $("motivo").textContent = motivo;
+    $("enlace").href = cancion.external_urls.spotify;
+    $("resultado").hidden = false;
+    $("recomendar").textContent = "Otra";
+    estado("");
+  } catch (e) {
+    estado(e.message);
+  }
+  $("recomendar").disabled = false;
+}
+
+function mostrar() {
+  const dentro = !!localStorage.getItem("token");
+  $("entrada").hidden = dentro;
+  $("app").hidden = !dentro;
+}
+
+(async function () {
+  $("clientId").value = localStorage.getItem("clientId") || "";
+  $("conectar").onclick = conectar;
+  $("recomendar").onclick = recomendar;
+  $("conocida").onclick = () => { if (actual) recordar(clave(actual)); recomendar(); };
+  const p = new URLSearchParams(location.search);
+  if (p.has("code") || p.has("error")) {
+    history.replaceState({}, "", location.pathname);
+    try {
+      if (p.get("error")) throw new Error("No se autorizó el acceso.");
+      if (p.get("state") !== localStorage.getItem("state")) throw new Error("Respuesta no válida.");
+      await canjear(p.get("code"));
+    } catch (e) { estado(e.message); }
+  }
+  mostrar();
+})();
+</script>
+</body>
+</html>
